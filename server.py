@@ -1,9 +1,10 @@
 """Stdlib-only server for The Ferryman (Twilio Conversation Relay).
 
 Routes:
-  GET /health  -> {"ok": true}
-  GET /twiml   -> TwiML pointing Conversation Relay at ws(s)://host/ws
-  WS  /ws      -> Conversation Relay JSON frames <-> FerrymanSession
+  GET /health       -> {"ok": true}
+  GET|POST /twiml   -> TwiML pointing Conversation Relay at ws(s)://host/ws
+                       (Twilio voice webhooks default to POST)
+  WS  /ws           -> Conversation Relay JSON frames <-> FerrymanSession
 
 No third-party deps so it can run anywhere (Fly.io/Render/VPS) unchanged.
 Honest scope: local skeleton, not yet deployed, no Twilio number attached.
@@ -31,8 +32,8 @@ def ws_accept(key: str) -> str:
     return base64.b64encode(digest).decode()
 
 
-def encode_frame(payload: bytes) -> bytes:
-    header = bytearray([0x81])  # FIN + text
+def encode_frame(payload: bytes, opcode: int = 0x1) -> bytes:
+    header = bytearray([0x80 | opcode])  # FIN + opcode (1=text, 0xA=pong)
     n = len(payload)
     if n < 126:
         header.append(n)
@@ -68,24 +69,39 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep logs clean; no caller data logged
         pass
 
+    def do_POST(self):
+        # Twilio voice webhook: form-encoded POST, body not needed.
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            self.rfile.read(length)
+        if self.path.split("?", 1)[0] == "/twiml":
+            self._twiml()
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def _twiml(self):
+        host = self.headers.get("Host", "localhost")
+        scheme = "wss" if self.headers.get("X-Forwarded-Proto") == "https" else "ws"
+        body = twiml(f"{scheme}://{host}/ws").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/xml")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
             body = b'{"ok": true}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/twiml":
-            host = self.headers.get("Host", "localhost")
-            scheme = "wss" if self.headers.get("X-Forwarded-Proto") == "https" else "ws"
-            body = twiml(f"{scheme}://{host}/ws").encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/xml")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+        elif path == "/twiml":
+            self._twiml()
+        elif path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
             self._websocket()
         else:
             self.send_response(404)
@@ -104,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
             if opcode is None or opcode == 0x8:  # EOF or close
                 break
             if opcode == 0x9:  # ping -> pong
-                self.wfile.write(bytes([0x8A, len(payload)]) + payload)
+                self.wfile.write(encode_frame(payload, opcode=0xA))
                 continue
             if opcode != 0x1:
                 continue
